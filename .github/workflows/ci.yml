@@ -26,6 +26,8 @@ jobs:
       - name: Run offline unit & CLI tests
         env:
           TMPDIR: /dev/shm/ci-tmp
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
         run: |
           mkdir -p /dev/shm/ci-tmp
           pytest -n auto --basetemp=/dev/shm/ci-tmp -m "not packaged and not corpus" --durations=15 -q
