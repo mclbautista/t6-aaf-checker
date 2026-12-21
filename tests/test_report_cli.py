@@ -314,6 +314,49 @@ def test_sigterm_delivered_to_another_thread_during_publication_removes_the_publ
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
+def test_sigterm_during_a_name_collision_still_cancels_without_publishing(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # The first link finds its name already taken, as a concurrent run would leave it.
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal\n"
+        "original_link = os.link\n"
+        "taken = []\n"
+        "def delayed_link(source, destination, *args, **kwargs):\n"
+        "    if not taken:\n"
+        "        taken.append(destination)\n"
+        "        open(destination, 'w').close()\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_link(source, destination, *args, **kwargs)\n"
+        "os.link = delayed_link\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    # Only the colliding name the fixture itself planted may remain.
+    remaining = {entry.name: file_hash(entry) for entry in path.parent.iterdir()
+                 if entry.name in original or entry.stat().st_size}
+    assert remaining == original
+
+
+def test_sigterm_during_staging_cleanup_removes_the_published_pair(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    startup_code(tmp_path, monkeypatch,
+        "import os, shutil, signal\n"
+        "original_rmtree = shutil.rmtree\n"
+        "def delayed_rmtree(*args, **kwargs):\n"
+        "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_rmtree(*args, **kwargs)\n"
+        "shutil.rmtree = delayed_rmtree\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
+
+
 def test_concurrent_checks_publish_distinct_complete_pairs(make_aaf, fixed_clock):
     path = make_aaf()
 

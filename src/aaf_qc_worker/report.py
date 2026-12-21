@@ -188,8 +188,9 @@ def publish_reports(sources, folder, name):
                 finally:
                     for signum, handler in previous.items():
                         signal.signal(signum, handler)
-                for received in pending:
-                    signal.raise_signal(received)
+                    # Replay inside the rollback handler, even when the link failed.
+                    for received in pending:
+                        signal.raise_signal(received)
         except BaseException as error:
             for destination in created:
                 destination.unlink()
@@ -253,12 +254,20 @@ def write_reports(path, report, *, mode=None, excluded_folders=()):
     prefix = "AAFGate" if mode is None else f"AAFGate_{mode}"
     name = f'{path.stem}_{prefix}_{report["verdict"]}_{stamp}'
     staging = staging_parent(path.parent, excluded_folders)
-    with tempfile.TemporaryDirectory(prefix="aaf-gate-", dir=staging) as scratch:
-        pdf = Path(scratch) / "report.pdf"
-        data = Path(scratch) / "report.json"
-        render_pdf(pdf, report)
-        data.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return publish_reports((pdf, data), path.parent, name)
+    published = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="aaf-gate-", dir=staging) as scratch:
+            pdf = Path(scratch) / "report.pdf"
+            data = Path(scratch) / "report.json"
+            render_pdf(pdf, report)
+            data.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            published = publish_reports((pdf, data), path.parent, name)
+    except BaseException:
+        # A cancel during staging cleanup must not leave published reports behind.
+        for destination in published:
+            Path(destination).unlink(missing_ok=True)
+        raise
+    return published
 
 
 def write_check_reports(path, verdict, findings, *, run_datetime=None, **metadata):
