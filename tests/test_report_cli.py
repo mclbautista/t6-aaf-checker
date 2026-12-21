@@ -333,6 +333,25 @@ def test_sigterm_as_publication_returns_removes_the_published_pair(tmp_path, mon
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
+def test_sigterm_as_write_reports_returns_removes_the_published_pair(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # Suspend at the instant publish_reports returns, before its caller stores the result.
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal, sys\n"
+        "def stop_on_return(frame, event, arg):\n"
+        "    if (event == 'return' and frame.f_code.co_name == 'write_reports'\n"
+        "            and frame.f_code.co_filename.endswith('report.py')):\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "sys.setprofile(stop_on_return)\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
+
+
 def test_sigterm_during_a_name_collision_still_cancels_without_publishing(tmp_path, monkeypatch):
     path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
     original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}

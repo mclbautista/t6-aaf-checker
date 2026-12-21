@@ -253,13 +253,14 @@ def aaf_report(
     return report
 
 
-def write_reports(path, report, *, mode=None, excluded_folders=()):
+def write_reports(path, report, *, mode=None, excluded_folders=(), published=None):
     path = path.resolve()
     stamp = datetime.fromisoformat(report["run_datetime"]).strftime("%Y%m%d-%H%M")
     prefix = "AAFGate" if mode is None else f"AAFGate_{mode}"
     name = f'{path.stem}_{prefix}_{report["verdict"]}_{stamp}'
     staging = staging_parent(path.parent, excluded_folders)
-    published = []
+    published = [] if published is None else published
+    published.clear()
     try:
         with tempfile.TemporaryDirectory(prefix="aaf-gate-", dir=staging) as scratch:
             pdf = Path(scratch) / "report.pdf"
@@ -276,15 +277,17 @@ def write_reports(path, report, *, mode=None, excluded_folders=()):
     return [str(destination) for destination in published]
 
 
-def write_check_reports(path, verdict, findings, *, run_datetime=None, **metadata):
+def write_check_reports(path, verdict, findings, *, run_datetime=None, published=None, **metadata):
     report = aaf_report(
         path, verdict, findings,
         run_datetime=run_datetime or datetime.now().astimezone(), **metadata,
     )
-    return write_reports(path, report)
+    return write_reports(path, report, published=published)
 
 
-def write_compare_reports(flagged, corrected, result, findings, diff_items, **metadata):
+def write_compare_reports(
+    flagged, corrected, result, findings, diff_items, *, published=None, **metadata,
+):
     headers = {}
     for role, path in (("flagged", flagged), ("corrected", corrected)):
         headers[role] = aaf_report(
@@ -314,4 +317,7 @@ def write_compare_reports(flagged, corrected, result, findings, diff_items, **me
     }
     if result.get("reason"):
         report["reason"] = result["reason"]
-    return write_reports(corrected, report, mode="Compare", excluded_folders=(flagged.parent,))
+    return write_reports(
+        corrected, report, mode="Compare", excluded_folders=(flagged.parent,),
+        published=published,
+    )

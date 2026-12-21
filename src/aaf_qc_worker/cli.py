@@ -97,29 +97,36 @@ def main():
         )
 
     report_paths = []
+    published = []
     try:
-        if args.command == "check":
-            report_paths = write_check_reports(
-                args.aaf, fields["verdict"], findings,
-                app_version=version("aaf-gate-worker"), rule_version=config["rule_version"],
-                reason=fields.get("reason"),
-                run_datetime=run_datetime,
-            )
-        else:
-            report_paths = write_compare_reports(
-                args.flagged, args.corrected, fields, compare_findings, diff_items,
-                app_version=version("aaf-gate-worker"), rule_version=config["rule_version"],
-                run_datetime=run_datetime,
-            )
-    except Exception as error:
-        fields["report_error"] = f"Report not saved: {str(error) or type(error).__name__}"
-    marker_paths = []
-    if args.command == "check" and fields["verdict"] == "FAIL":
         try:
-            marker_paths = write_markers(args.aaf, fields["verdict"], findings, timings, run_datetime)
+            if args.command == "check":
+                report_paths = write_check_reports(
+                    args.aaf, fields["verdict"], findings,
+                    app_version=version("aaf-gate-worker"), rule_version=config["rule_version"],
+                    reason=fields.get("reason"),
+                    run_datetime=run_datetime, published=published,
+                )
+            else:
+                report_paths = write_compare_reports(
+                    args.flagged, args.corrected, fields, compare_findings, diff_items,
+                    app_version=version("aaf-gate-worker"), rule_version=config["rule_version"],
+                    run_datetime=run_datetime, published=published,
+                )
         except Exception as error:
-            fields["marker_error"] = f"Markers not saved: {str(error) or type(error).__name__}"
-    if marker_paths:
-        fields["marker_paths"] = marker_paths
+            fields["report_error"] = f"Report not saved: {str(error) or type(error).__name__}"
+        marker_paths = []
+        if args.command == "check" and fields["verdict"] == "FAIL":
+            try:
+                marker_paths = write_markers(args.aaf, fields["verdict"], findings, timings, run_datetime)
+            except Exception as error:
+                fields["marker_error"] = f"Markers not saved: {str(error) or type(error).__name__}"
+        if marker_paths:
+            fields["marker_paths"] = marker_paths
+    except BaseException:
+        # A cancel before the terminal event must not leave published reports behind.
+        for destination in published:
+            Path(destination).unlink(missing_ok=True)
+        raise
     emit("terminal", **fields, report_paths=report_paths)
     return {"PASS": 0, "FAIL": 1, "ERROR": 2}[fields["verdict"]]
