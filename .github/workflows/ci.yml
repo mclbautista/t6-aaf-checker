@@ -38,4 +38,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run app tests
-        run: swift test --package-path app
+        # Serial: the queue tests poll for state within 5 s and flake when run in parallel.
+        # Prebuilts avoid compiling swift-syntax for the swift-testing macros.
+        run: swift test --package-path app --enable-experimental-prebuilts --no-parallel
