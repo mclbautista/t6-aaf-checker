@@ -31,3 +31,11 @@ jobs:
         run: |
           mkdir -p /dev/shm/ci-tmp
           pytest -n auto --basetemp=/dev/shm/ci-tmp -m "not packaged and not corpus" --durations=15 -q
+
+  swift-test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run app tests
+        run: swift test --package-path app
