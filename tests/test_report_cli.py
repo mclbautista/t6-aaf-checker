@@ -292,6 +292,28 @@ def test_sigterm_during_publication_removes_the_already_published_file(tmp_path,
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
+def test_sigterm_delivered_to_another_thread_during_publication_removes_the_published_file(
+    tmp_path, monkeypatch,
+):
+    # Numeric libraries keep worker threads that can receive the process signal.
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal, threading\n"
+        "threading.Thread(target=threading.Event().wait, daemon=True).start()\n"
+        "original_link = os.link\n"
+        "def delayed_link(source, destination, *args, **kwargs):\n"
+        "    original_link(source, destination, *args, **kwargs)\n"
+        "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "os.link = delayed_link\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
+
+
 def test_concurrent_checks_publish_distinct_complete_pairs(make_aaf, fixed_clock):
     path = make_aaf()
 

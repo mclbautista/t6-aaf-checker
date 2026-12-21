@@ -175,14 +175,21 @@ def publish_reports(sources, folder, name):
         try:
             for source, destination in zip(sources, destinations):
                 # Defer termination until the new name is recorded for rollback.
-                previous_mask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT},
-                )
+                # A signal mask is per thread, so numeric-library threads could
+                # still receive the signal; a deferring handler covers them all.
+                pending = []
+                previous = {
+                    signum: signal.signal(signum, lambda received, frame: pending.append(received))
+                    for signum in (signal.SIGTERM, signal.SIGINT)
+                }
                 try:
                     os.link(source, destination)
                     created.append(destination)
                 finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                    for signum, handler in previous.items():
+                        signal.signal(signum, handler)
+                for received in pending:
+                    signal.raise_signal(received)
         except BaseException as error:
             for destination in created:
                 destination.unlink()

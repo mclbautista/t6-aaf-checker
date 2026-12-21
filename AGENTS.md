@@ -18,7 +18,7 @@
 
 ## Guardrails & Gotchas
 - **Python version & markers**: Requires Python `==3.12.*`; `-m packaged` requires a built arm64 onedir worker (`scripts/build_worker.sh`), and `-m corpus` requires local `AAF_GATE_CORPUS`.
-- **SwiftUI & macOS build**: Run `swift test --package-path app` (serial `--no-parallel` if timing-sensitive) and `./scripts/build_app.sh` on Apple Silicon macOS with Command Line Tools; CI runs Python offline checks on Ubuntu with `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, and `--basetemp=/dev/shm/ci-tmp`.
+- **SwiftUI & macOS build**: Run `swift test --package-path app` (serial `--no-parallel` if timing-sensitive) and `./scripts/build_app.sh` on Apple Silicon macOS with Command Line Tools; CI runs Python offline checks on Ubuntu with `--basetemp=/dev/shm/ci-tmp` and no thread-count overrides.
 - **Synthetic fixtures only**: Tests invoke `aaf-qc-worker` as a subprocess against temporary synthetic AAFs; never commit real media or client names.
 
 ## Agent Skills & Deeper Docs
