@@ -47,6 +47,7 @@ public struct WorkerRunner: Sendable {
                 let stderr = Pipe()
                 process.standardOutput = stdout
                 process.standardError = stderr
+                process.terminationHandler = { p in diag("terminationHandler pid=\(p.processIdentifier) reason=\(p.terminationReason.rawValue)") }
                 try control.start(process)
                 diag("started pid=\(process.processIdentifier) args=\(arguments.last ?? "")")
                 defer { control.finish() }
@@ -154,6 +155,7 @@ private func readChunk(_ handle: FileHandle) async throws -> Data? {
 private func waitForExit(_ process: Process) async {
     await withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .utility).async {
+            diag("waitUntilExit begin pid=\(process.processIdentifier) isRunning=\(process.isRunning) thread=\(pthread_mach_thread_np(pthread_self()))")
             process.waitUntilExit()
             continuation.resume()
         }
@@ -212,7 +214,6 @@ private final class WorkerProcessControl: @unchecked Sendable {
             diag("kill task began after \((DispatchTime.now().uptimeNanoseconds - scheduled.uptimeNanoseconds) / 1_000_000) ms")
             try? await Task.sleep(for: .milliseconds(500))
             diag("kill task woke after \((DispatchTime.now().uptimeNanoseconds - scheduled.uptimeNanoseconds) / 1_000_000) ms")
-            psDump("before kill")
             self.lock.withLock {
                 diag("kill check process=\(self.process?.processIdentifier ?? -1) running=\(self.process?.isRunning ?? false)")
                 if let process = self.process, process.isRunning {
@@ -220,8 +221,6 @@ private final class WorkerProcessControl: @unchecked Sendable {
                     diag("SIGKILL pid=\(process.processIdentifier) rc=\(rc) errno=\(errno)")
                 }
             }
-            try? await Task.sleep(for: .milliseconds(700))
-            psDump("700 ms after kill")
         }
     }
 }
@@ -232,16 +231,3 @@ func diag(_ message: String) {
     FileHandle.standardError.write(Data("[diag62 \(ms)] \(message)\n".utf8))
 }
 
-func psDump(_ label: String) {
-    let ps = Process()
-    ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-    ps.arguments = ["-A", "-o", "pid,ppid,pgid,stat,etime,command"]
-    let out = Pipe()
-    ps.standardOutput = out
-    do { try ps.run() } catch { diag("ps failed \(error)"); return }
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    ps.waitUntilExit()
-    let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
-        .filter { ($0.contains("/bin/sh") && $0.contains("/worker ")) || $0.hasSuffix("sleep)") || $0.contains("sleep 0") || $0.contains("PID") }
-    diag("ps \(label):\n" + lines.joined(separator: "\n"))
-}
