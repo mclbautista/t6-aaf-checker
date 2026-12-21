@@ -341,6 +341,61 @@ def test_cancel_at_a_late_boundary_removes_the_published_pair(tmp_path, monkeypa
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
+def test_sigterm_during_a_name_collision_still_cancels_without_publishing(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # The first link finds its name already taken, as a concurrent run would leave it.
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal\n"
+        "original_link = os.link\n"
+        "taken = []\n"
+        "def delayed_link(source, destination, *args, **kwargs):\n"
+        "    if not taken:\n"
+        "        taken.append(destination)\n"
+        "        open(destination, 'w').close()\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_link(source, destination, *args, **kwargs)\n"
+        "os.link = delayed_link\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    # Only the colliding name the fixture itself planted may remain.
+    remaining = {entry.name: file_hash(entry) for entry in path.parent.iterdir()
+                 if entry.name in original or entry.stat().st_size}
+    assert remaining == original
+
+
+def test_sigterm_during_collision_cleanup_still_removes_the_published_pdf(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # An existing JSON report makes the second link collide, so the PDF just
+    # linked is cleaned up; the cancel lands as that cleanup starts to unlink.
+    startup_code(tmp_path, monkeypatch,
+        "import os, pathlib, signal\n"
+        "original_link = os.link\n"
+        "def colliding_link(source, destination, *args, **kwargs):\n"
+        "    if str(destination).endswith('.json') and not os.path.exists(destination):\n"
+        "        open(destination, 'w').close()\n"
+        "    return original_link(source, destination, *args, **kwargs)\n"
+        "os.link = colliding_link\n"
+        "original_unlink = pathlib.Path.unlink\n"
+        "stopped = []\n"
+        "def delayed_unlink(self, *args, **kwargs):\n"
+        "    if not stopped and self.suffix == '.pdf' and 'cancelled_AAFGate' in self.name:\n"
+        "        stopped.append(1)\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_unlink(self, *args, **kwargs)\n"
+        "pathlib.Path.unlink = delayed_unlink\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert not list(path.parent.glob("*.pdf"))
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()
+            if entry.name in original} == original
+
+
 def test_sigterm_during_staging_cleanup_removes_the_published_pair(tmp_path, monkeypatch):
     path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
     original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}

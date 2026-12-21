@@ -197,8 +197,11 @@ def publish_reports(sources, folder, name, created=None):
                     for received in pending:
                         signal.raise_signal(received)
         except BaseException as error:
-            while created:
-                created.pop().unlink(missing_ok=True)
+            # Keep each name listed until it is gone, so a cancel during the
+            # cleanup still lets the caller finish the rollback.
+            for destination in list(created):
+                destination.unlink(missing_ok=True)
+                created.remove(destination)
             if not isinstance(error, FileExistsError):
                 raise
             number += 1
