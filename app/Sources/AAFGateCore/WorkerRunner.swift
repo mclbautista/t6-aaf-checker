@@ -48,6 +48,7 @@ public struct WorkerRunner: Sendable {
                 process.standardOutput = stdout
                 process.standardError = stderr
                 try control.start(process)
+                diag("started pid=\(process.processIdentifier) args=\(arguments.last ?? "")")
                 defer { control.finish() }
 
                 // Drain stderr concurrently so a verbose worker cannot fill its pipe.
@@ -87,8 +88,10 @@ public struct WorkerRunner: Sendable {
                             try await consume(line)
                         }
                     }
+                    diag("stdout EOF pid=\(process.processIdentifier)")
                     try await consume(pending)
                     await waitForExit(process)
+                    diag("exited pid=\(process.processIdentifier) reason=\(process.terminationReason.rawValue) status=\(process.terminationStatus)")
                     let stderrText = await diagnostics.value
                     try control.checkCancellation()
                     guard let terminal else {
@@ -107,16 +110,19 @@ public struct WorkerRunner: Sendable {
                     }
                     return terminal
                 } catch {
+                    diag("catch \(error) pid=\(process.processIdentifier)")
                     control.stop()
                     // Closing stdout also unblocks a worker still trying to write.
                     try? stdout.fileHandleForReading.close()
                     await waitForExit(process)
                     _ = await diagnostics.value
+                    diag("catch done pid=\(process.processIdentifier)")
                     try control.checkCancellation()
                     throw error
                 }
             }.value
         } onCancel: {
+            diag("onCancel")
             control.cancel()
         }
     }
@@ -194,18 +200,48 @@ private final class WorkerProcessControl: @unchecked Sendable {
 
     func stop() {
         let needsKill = lock.withLock {
+            diag("stop process=\(process?.processIdentifier ?? -1) running=\(process?.isRunning ?? false)")
             guard let process, process.isRunning else { return false }
             process.terminate()
+            diag("terminate sent pid=\(process.processIdentifier)")
             return true
         }
         guard needsKill else { return }
+        let scheduled = DispatchTime.now()
         Task.detached {
+            diag("kill task began after \((DispatchTime.now().uptimeNanoseconds - scheduled.uptimeNanoseconds) / 1_000_000) ms")
             try? await Task.sleep(for: .milliseconds(500))
+            diag("kill task woke after \((DispatchTime.now().uptimeNanoseconds - scheduled.uptimeNanoseconds) / 1_000_000) ms")
+            psDump("before kill")
             self.lock.withLock {
+                diag("kill check process=\(self.process?.processIdentifier ?? -1) running=\(self.process?.isRunning ?? false)")
                 if let process = self.process, process.isRunning {
-                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    let rc = Darwin.kill(process.processIdentifier, SIGKILL)
+                    diag("SIGKILL pid=\(process.processIdentifier) rc=\(rc) errno=\(errno)")
                 }
             }
+            try? await Task.sleep(for: .milliseconds(700))
+            psDump("700 ms after kill")
         }
     }
+}
+
+// DIAGNOSTIC (temporary, #62)
+func diag(_ message: String) {
+    let ms = DispatchTime.now().uptimeNanoseconds / 1_000_000
+    FileHandle.standardError.write(Data("[diag62 \(ms)] \(message)\n".utf8))
+}
+
+func psDump(_ label: String) {
+    let ps = Process()
+    ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+    ps.arguments = ["-A", "-o", "pid,ppid,pgid,stat,etime,command"]
+    let out = Pipe()
+    ps.standardOutput = out
+    do { try ps.run() } catch { diag("ps failed \(error)"); return }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    ps.waitUntilExit()
+    let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        .filter { ($0.contains("/bin/sh") && $0.contains("/worker ")) || $0.hasSuffix("sleep)") || $0.contains("sleep 0") || $0.contains("PID") }
+    diag("ps \(label):\n" + lines.joined(separator: "\n"))
 }
