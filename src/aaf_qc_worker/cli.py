@@ -123,10 +123,10 @@ def main():
                 fields["marker_error"] = f"Markers not saved: {str(error) or type(error).__name__}"
         if marker_paths:
             fields["marker_paths"] = marker_paths
+        emit("terminal", **fields, report_paths=report_paths)
     except BaseException:
-        # A cancel before the terminal event must not leave published reports behind.
+        # A cancel up to and including the terminal event must not leave published reports behind.
         for destination in published:
             Path(destination).unlink(missing_ok=True)
         raise
-    emit("terminal", **fields, report_paths=report_paths)
     return {"PASS": 0, "FAIL": 1, "ERROR": 2}[fields["verdict"]]

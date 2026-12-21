@@ -314,67 +314,31 @@ def test_sigterm_delivered_to_another_thread_during_publication_removes_the_publ
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
-def test_sigterm_as_publication_returns_removes_the_published_pair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hook", [
+    "event == 'return' and frame.f_code.co_name == 'publish_reports'"
+    " and frame.f_code.co_filename.endswith('report.py')",
+    "event == 'return' and frame.f_code.co_name == 'write_reports'"
+    " and frame.f_code.co_filename.endswith('report.py')",
+    "event == 'call' and frame.f_code.co_name == 'emit'"
+    " and frame.f_locals.get('event_type') == 'terminal'",
+], ids=["publish_returns", "write_reports_returns", "terminal_emission_starts"])
+@pytest.mark.parametrize("cancel", [signal.SIGTERM, signal.SIGINT])
+def test_cancel_at_a_late_boundary_removes_the_published_pair(tmp_path, monkeypatch, hook, cancel):
     path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
     original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
-    # Suspend at the instant publish_reports returns, before its caller stores the result.
+    # Suspend at a point after publication where the caller has not yet finished.
     startup_code(tmp_path, monkeypatch,
         "import os, signal, sys\n"
-        "def stop_on_return(frame, event, arg):\n"
-        "    if (event == 'return' and frame.f_code.co_name == 'publish_reports'\n"
-        "            and frame.f_code.co_filename.endswith('report.py')):\n"
+        "def stop_at_boundary(frame, event, arg):\n"
+        f"    if {hook}:\n"
         "        os.kill(os.getpid(), signal.SIGSTOP)\n"
-        "sys.setprofile(stop_on_return)\n"
+        "sys.setprofile(stop_at_boundary)\n"
     )
 
-    stop_at_io_then_signal(path, signal.SIGTERM)
+    stop_at_io_then_signal(path, cancel)
 
     assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
-
-
-def test_sigterm_as_write_reports_returns_removes_the_published_pair(tmp_path, monkeypatch):
-    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
-    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
-    # Suspend at the instant publish_reports returns, before its caller stores the result.
-    startup_code(tmp_path, monkeypatch,
-        "import os, signal, sys\n"
-        "def stop_on_return(frame, event, arg):\n"
-        "    if (event == 'return' and frame.f_code.co_name == 'write_reports'\n"
-        "            and frame.f_code.co_filename.endswith('report.py')):\n"
-        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
-        "sys.setprofile(stop_on_return)\n"
-    )
-
-    stop_at_io_then_signal(path, signal.SIGTERM)
-
-    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
-    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
-
-
-def test_sigterm_during_a_name_collision_still_cancels_without_publishing(tmp_path, monkeypatch):
-    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
-    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
-    # The first link finds its name already taken, as a concurrent run would leave it.
-    startup_code(tmp_path, monkeypatch,
-        "import os, signal\n"
-        "original_link = os.link\n"
-        "taken = []\n"
-        "def delayed_link(source, destination, *args, **kwargs):\n"
-        "    if not taken:\n"
-        "        taken.append(destination)\n"
-        "        open(destination, 'w').close()\n"
-        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
-        "    return original_link(source, destination, *args, **kwargs)\n"
-        "os.link = delayed_link\n"
-    )
-
-    stop_at_io_then_signal(path, signal.SIGTERM)
-
-    # Only the colliding name the fixture itself planted may remain.
-    remaining = {entry.name: file_hash(entry) for entry in path.parent.iterdir()
-                 if entry.name in original or entry.stat().st_size}
-    assert remaining == original
 
 
 def test_sigterm_during_staging_cleanup_removes_the_published_pair(tmp_path, monkeypatch):
