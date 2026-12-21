@@ -47,9 +47,9 @@ public struct WorkerRunner: Sendable {
                 let stderr = Pipe()
                 process.standardOutput = stdout
                 process.standardError = stderr
-                process.terminationHandler = { p in diag("terminationHandler pid=\(p.processIdentifier) reason=\(p.terminationReason.rawValue)") }
+                let processExit = ProcessExit()
+                process.terminationHandler = { _ in processExit.signal() }
                 try control.start(process)
-                diag("started pid=\(process.processIdentifier) args=\(arguments.last ?? "")")
                 defer { control.finish() }
 
                 // Drain stderr concurrently so a verbose worker cannot fill its pipe.
@@ -89,10 +89,8 @@ public struct WorkerRunner: Sendable {
                             try await consume(line)
                         }
                     }
-                    diag("stdout EOF pid=\(process.processIdentifier)")
                     try await consume(pending)
-                    await waitForExit(process)
-                    diag("exited pid=\(process.processIdentifier) reason=\(process.terminationReason.rawValue) status=\(process.terminationStatus)")
+                    await processExit.wait()
                     let stderrText = await diagnostics.value
                     try control.checkCancellation()
                     guard let terminal else {
@@ -111,19 +109,16 @@ public struct WorkerRunner: Sendable {
                     }
                     return terminal
                 } catch {
-                    diag("catch \(error) pid=\(process.processIdentifier)")
                     control.stop()
                     // Closing stdout also unblocks a worker still trying to write.
                     try? stdout.fileHandleForReading.close()
-                    await waitForExit(process)
+                    await processExit.wait()
                     _ = await diagnostics.value
-                    diag("catch done pid=\(process.processIdentifier)")
                     try control.checkCancellation()
                     throw error
                 }
             }.value
         } onCancel: {
-            diag("onCancel")
             control.cancel()
         }
     }
@@ -152,12 +147,30 @@ private func readChunk(_ handle: FileHandle) async throws -> Data? {
     }
 }
 
-private func waitForExit(_ process: Process) async {
-    await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-            diag("waitUntilExit begin pid=\(process.processIdentifier) isRunning=\(process.isRunning) thread=\(pthread_mach_thread_np(pthread_self()))")
-            process.waitUntilExit()
-            continuation.resume()
+/// Waits for Process's terminationHandler, which runs once the exit status is
+/// set. Process.waitUntilExit() is not used: on GitHub's macos-26 runner it
+/// returned seconds after the worker exited, only when another child exited.
+private final class ProcessExit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var exited = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        let ready = lock.withLock {
+            exited = true
+            defer { waiters = [] }
+            return waiters
+        }
+        ready.forEach { $0.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let done = lock.withLock {
+                if !exited { waiters.append(continuation) }
+                return exited
+            }
+            if done { continuation.resume() }
         }
     }
 }
@@ -202,32 +215,18 @@ private final class WorkerProcessControl: @unchecked Sendable {
 
     func stop() {
         let needsKill = lock.withLock {
-            diag("stop process=\(process?.processIdentifier ?? -1) running=\(process?.isRunning ?? false)")
             guard let process, process.isRunning else { return false }
             process.terminate()
-            diag("terminate sent pid=\(process.processIdentifier)")
             return true
         }
         guard needsKill else { return }
-        let scheduled = DispatchTime.now()
         Task.detached {
-            diag("kill task began after \((DispatchTime.now().uptimeNanoseconds - scheduled.uptimeNanoseconds) / 1_000_000) ms")
             try? await Task.sleep(for: .milliseconds(500))
-            diag("kill task woke after \((DispatchTime.now().uptimeNanoseconds - scheduled.uptimeNanoseconds) / 1_000_000) ms")
             self.lock.withLock {
-                diag("kill check process=\(self.process?.processIdentifier ?? -1) running=\(self.process?.isRunning ?? false)")
                 if let process = self.process, process.isRunning {
-                    let rc = Darwin.kill(process.processIdentifier, SIGKILL)
-                    diag("SIGKILL pid=\(process.processIdentifier) rc=\(rc) errno=\(errno)")
+                    Darwin.kill(process.processIdentifier, SIGKILL)
                 }
             }
         }
     }
 }
-
-// DIAGNOSTIC (temporary, #62)
-func diag(_ message: String) {
-    let ms = DispatchTime.now().uptimeNanoseconds / 1_000_000
-    FileHandle.standardError.write(Data("[diag62 \(ms)] \(message)\n".utf8))
-}
-
