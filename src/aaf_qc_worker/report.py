@@ -165,13 +165,18 @@ def render_pdf(destination, report):
     ).build(rows, canvasmaker=ReportCanvas)
 
 
-def publish_reports(sources, folder, name):
-    """Hard links publish complete files atomically and refuse existing names."""
+def publish_reports(sources, folder, name, created=None):
+    """Hard links publish complete files atomically and refuse existing names.
+
+    Names are recorded in `created` as they are linked, so a caller that owns
+    the list can roll back even when cancelled after this function returns.
+    """
+    created = [] if created is None else created
     number = 1
     while True:
         suffix = "" if number == 1 else f"_{number}"
         destinations = [folder / f"{name}{suffix}{source.suffix}" for source in sources]
-        created = []
+        created.clear()
         try:
             for source, destination in zip(sources, destinations):
                 # Defer termination until the new name is recorded for rollback.
@@ -192,8 +197,8 @@ def publish_reports(sources, folder, name):
                     for received in pending:
                         signal.raise_signal(received)
         except BaseException as error:
-            for destination in created:
-                destination.unlink()
+            while created:
+                created.pop().unlink(missing_ok=True)
             if not isinstance(error, FileExistsError):
                 raise
             number += 1
@@ -261,13 +266,14 @@ def write_reports(path, report, *, mode=None, excluded_folders=()):
             data = Path(scratch) / "report.json"
             render_pdf(pdf, report)
             data.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            published = publish_reports((pdf, data), path.parent, name)
+            publish_reports((pdf, data), path.parent, name, published)
     except BaseException:
-        # A cancel during staging cleanup must not leave published reports behind.
+        # A cancel after publication, even on return or staging cleanup, must
+        # not leave published reports behind.
         for destination in published:
-            Path(destination).unlink(missing_ok=True)
+            destination.unlink(missing_ok=True)
         raise
-    return published
+    return [str(destination) for destination in published]
 
 
 def write_check_reports(path, verdict, findings, *, run_datetime=None, **metadata):
