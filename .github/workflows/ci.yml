@@ -31,3 +31,13 @@ jobs:
         run: |
           mkdir -p /dev/shm/ci-tmp
           pytest -n auto --basetemp=/dev/shm/ci-tmp -m "not packaged and not corpus" --durations=15 -q
+
+  swift-test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run app tests
+        # Serial: the queue tests poll for state within 5 s and flake when run in parallel.
+        # Prebuilts avoid compiling swift-syntax for the swift-testing macros.
+        run: swift test --package-path app --enable-experimental-prebuilts --no-parallel
