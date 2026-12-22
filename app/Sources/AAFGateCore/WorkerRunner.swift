@@ -47,6 +47,8 @@ public struct WorkerRunner: Sendable {
                 let stderr = Pipe()
                 process.standardOutput = stdout
                 process.standardError = stderr
+                let processExit = ProcessExit()
+                process.terminationHandler = { _ in processExit.signal() }
                 try control.start(process)
                 defer { control.finish() }
 
@@ -88,7 +90,7 @@ public struct WorkerRunner: Sendable {
                         }
                     }
                     try await consume(pending)
-                    await waitForExit(process)
+                    await processExit.wait()
                     let stderrText = await diagnostics.value
                     try control.checkCancellation()
                     guard let terminal else {
@@ -110,7 +112,7 @@ public struct WorkerRunner: Sendable {
                     control.stop()
                     // Closing stdout also unblocks a worker still trying to write.
                     try? stdout.fileHandleForReading.close()
-                    await waitForExit(process)
+                    await processExit.wait()
                     _ = await diagnostics.value
                     try control.checkCancellation()
                     throw error
@@ -145,11 +147,30 @@ private func readChunk(_ handle: FileHandle) async throws -> Data? {
     }
 }
 
-private func waitForExit(_ process: Process) async {
-    await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-            process.waitUntilExit()
-            continuation.resume()
+/// Waits for Process's terminationHandler, which runs once the exit status is
+/// set. Process.waitUntilExit() is not used: on GitHub's macos-26 runner it
+/// returned seconds after the worker exited, only when another child exited.
+private final class ProcessExit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var exited = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        let ready = lock.withLock {
+            exited = true
+            defer { waiters = [] }
+            return waiters
+        }
+        ready.forEach { $0.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let done = lock.withLock {
+                if !exited { waiters.append(continuation) }
+                return exited
+            }
+            if done { continuation.resume() }
         }
     }
 }
