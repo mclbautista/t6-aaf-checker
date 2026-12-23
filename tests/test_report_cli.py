@@ -292,6 +292,226 @@ def test_sigterm_during_publication_removes_the_already_published_file(tmp_path,
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
+def test_sigterm_delivered_to_another_thread_during_publication_removes_the_published_file(
+    tmp_path, monkeypatch,
+):
+    # Numeric libraries keep worker threads that can receive the process signal.
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal, threading\n"
+        "threading.Thread(target=threading.Event().wait, daemon=True).start()\n"
+        "original_link = os.link\n"
+        "def delayed_link(source, destination, *args, **kwargs):\n"
+        "    original_link(source, destination, *args, **kwargs)\n"
+        "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "os.link = delayed_link\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
+
+
+@pytest.mark.parametrize("hook", [
+    "event == 'return' and frame.f_code.co_name == 'publish_reports'"
+    " and frame.f_code.co_filename.endswith('report.py')",
+    "event == 'return' and frame.f_code.co_name == 'write_reports'"
+    " and frame.f_code.co_filename.endswith('report.py')",
+    "event == 'call' and frame.f_code.co_name == 'emit'"
+    " and frame.f_locals.get('event_type') == 'terminal'",
+], ids=["publish_returns", "write_reports_returns", "terminal_emission_starts"])
+@pytest.mark.parametrize("cancel", [signal.SIGTERM, signal.SIGINT])
+def test_cancel_at_a_late_boundary_removes_the_published_pair(tmp_path, monkeypatch, hook, cancel):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # Suspend at a point after publication where the caller has not yet finished.
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal, sys\n"
+        "def stop_at_boundary(frame, event, arg):\n"
+        f"    if {hook}:\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "sys.setprofile(stop_at_boundary)\n"
+    )
+
+    stop_at_io_then_signal(path, cancel)
+
+    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
+
+
+def test_sigterm_during_a_name_collision_still_cancels_without_publishing(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # The first link finds its name already taken, as a concurrent run would leave it.
+    startup_code(tmp_path, monkeypatch,
+        "import os, signal\n"
+        "original_link = os.link\n"
+        "taken = []\n"
+        "def delayed_link(source, destination, *args, **kwargs):\n"
+        "    if not taken:\n"
+        "        taken.append(destination)\n"
+        "        open(destination, 'w').close()\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_link(source, destination, *args, **kwargs)\n"
+        "os.link = delayed_link\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    # Only the colliding name the fixture itself planted may remain.
+    remaining = {entry.name: file_hash(entry) for entry in path.parent.iterdir()
+                 if entry.name in original or entry.stat().st_size}
+    assert remaining == original
+
+
+def test_sigterm_during_collision_cleanup_still_removes_the_published_pdf(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    # An existing JSON report makes the second link collide, so the PDF just
+    # linked is cleaned up; the cancel lands as that cleanup starts to unlink.
+    startup_code(tmp_path, monkeypatch,
+        "import os, pathlib, signal\n"
+        "original_link = os.link\n"
+        "def colliding_link(source, destination, *args, **kwargs):\n"
+        "    if str(destination).endswith('.json') and not os.path.exists(destination):\n"
+        "        open(destination, 'w').close()\n"
+        "    return original_link(source, destination, *args, **kwargs)\n"
+        "os.link = colliding_link\n"
+        "original_unlink = pathlib.Path.unlink\n"
+        "stopped = []\n"
+        "def delayed_unlink(self, *args, **kwargs):\n"
+        "    if not stopped and self.suffix == '.pdf' and 'cancelled_AAFGate' in self.name:\n"
+        "        stopped.append(1)\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_unlink(self, *args, **kwargs)\n"
+        "pathlib.Path.unlink = delayed_unlink\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert not list(path.parent.glob("*.pdf"))
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()
+            if entry.name in original} == original
+
+
+def test_sigterm_during_staging_cleanup_removes_the_published_pair(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "cancelled.aaf")
+    original = {entry.name: file_hash(entry) for entry in path.parent.iterdir()}
+    startup_code(tmp_path, monkeypatch,
+        "import os, shutil, signal\n"
+        "original_rmtree = shutil.rmtree\n"
+        "def delayed_rmtree(*args, **kwargs):\n"
+        "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    return original_rmtree(*args, **kwargs)\n"
+        "shutil.rmtree = delayed_rmtree\n"
+    )
+
+    stop_at_io_then_signal(path, signal.SIGTERM)
+
+    assert sorted(entry.name for entry in path.parent.iterdir()) == sorted(original)
+    assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
+
+
+def wait_until_stopped(process):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        pid, status = os.waitpid(process.pid, os.WUNTRACED | os.WNOHANG)
+        if pid:
+            if os.WIFSTOPPED(status):
+                return
+            pytest.fail("Worker exited before reaching the delayed filesystem call")
+        time.sleep(0.01)
+    pytest.fail("Worker did not reach the delayed filesystem call")
+
+
+def test_cancelled_rollback_does_not_delete_a_concurrent_runs_reports(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "shared.aaf")
+    # Both runs share a frozen clock, so they publish under the same names.
+    # Only the cancelled run suspends: once as staging is cleaned up after
+    # publication, and again after its rollback has unlinked both reports.
+    startup_code(tmp_path, monkeypatch,
+        "import datetime, os\n"
+        "class FixedDatetime(datetime.datetime):\n"
+        "    @classmethod\n"
+        "    def now(cls, tz=None):\n"
+        "        return cls(2026, 11, 18, 9, 45, tzinfo=tz)\n"
+        "datetime.datetime = FixedDatetime\n"
+        "if os.environ.get('AAF_GATE_TEST_CANCELLED_RUN'):\n"
+        "    import pathlib, shutil, signal\n"
+        "    original_rmtree = shutil.rmtree\n"
+        "    def delayed_rmtree(*args, **kwargs):\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "        return original_rmtree(*args, **kwargs)\n"
+        "    shutil.rmtree = delayed_rmtree\n"
+        "    original_unlink = pathlib.Path.unlink\n"
+        "    unlinked = []\n"
+        "    def delayed_unlink(self, *args, **kwargs):\n"
+        "        result = original_unlink(self, *args, **kwargs)\n"
+        "        if 'AAFGate' in self.name:\n"
+        "            unlinked.append(self)\n"
+        "            if len(unlinked) == 2:\n"
+        "                os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "        return result\n"
+        "    pathlib.Path.unlink = delayed_unlink\n"
+    )
+    cancelled = subprocess.Popen(
+        [sys.executable, str(WORKER), "check", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=dict(os.environ, AAF_GATE_TEST_CANCELLED_RUN="1"),
+    )
+    try:
+        wait_until_stopped(cancelled)
+        cancelled.send_signal(signal.SIGTERM)
+        cancelled.send_signal(signal.SIGCONT)
+        wait_until_stopped(cancelled)
+        assert not list(path.parent.glob("*AAFGate*"))
+
+        # A concurrent run now publishes its reports under the freed names.
+        saved = reports(check(path))
+        assert saved[".pdf"].stem == "shared_AAFGate_PASS_20261118-0945"
+        published = {suffix: file_hash(report) for suffix, report in saved.items()}
+
+        cancelled.send_signal(signal.SIGCONT)
+        stdout, _ = cancelled.communicate(timeout=15)
+        assert not any(json.loads(line)["type"] == "terminal" for line in stdout.splitlines())
+        assert cancelled.returncode != 0
+    finally:
+        if cancelled.poll() is None:
+            cancelled.kill()
+        cancelled.communicate()
+
+    assert {suffix: file_hash(report) for suffix, report in saved.items()
+            if report.exists()} == published
+
+
+def test_broken_stdout_at_terminal_emission_keeps_the_finished_reports(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "finished.aaf")
+    # The reader goes away just before the terminal event; nothing cancels the run.
+    startup_code(tmp_path, monkeypatch,
+        "import os, sys\n"
+        "def break_stdout(frame, event, arg):\n"
+        "    if (event == 'call' and frame.f_code.co_name == 'emit'\n"
+        "            and frame.f_locals.get('event_type') == 'terminal'):\n"
+        "        reader, writer = os.pipe()\n"
+        "        os.close(reader)\n"
+        "        os.dup2(writer, 1)\n"
+        "sys.setprofile(break_stdout)\n"
+    )
+
+    process = subprocess.run(
+        [sys.executable, str(WORKER), "check", str(path)],
+        capture_output=True, text=True, timeout=15,
+    )
+
+    assert process.returncode != 0
+    assert "BrokenPipeError" in process.stderr
+    assert not any(json.loads(line)["type"] == "terminal" for line in process.stdout.splitlines())
+    assert len(list(path.parent.glob("finished_AAFGate_PASS_*.pdf"))) == 1
+    assert len(list(path.parent.glob("finished_AAFGate_PASS_*.json"))) == 1
+
+
 def test_concurrent_checks_publish_distinct_complete_pairs(make_aaf, fixed_clock):
     path = make_aaf()
 

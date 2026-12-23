@@ -165,27 +165,43 @@ def render_pdf(destination, report):
     ).build(rows, canvasmaker=ReportCanvas)
 
 
-def publish_reports(sources, folder, name):
-    """Hard links publish complete files atomically and refuse existing names."""
+def publish_reports(sources, folder, name, created=None):
+    """Hard links publish complete files atomically and refuse existing names.
+
+    Names are recorded in `created` as they are linked, so a caller that owns
+    the list can roll back even when cancelled after this function returns.
+    """
+    created = [] if created is None else created
     number = 1
     while True:
         suffix = "" if number == 1 else f"_{number}"
         destinations = [folder / f"{name}{suffix}{source.suffix}" for source in sources]
-        created = []
+        created.clear()
         try:
             for source, destination in zip(sources, destinations):
                 # Defer termination until the new name is recorded for rollback.
-                previous_mask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT},
-                )
+                # A signal mask is per thread, so numeric-library threads could
+                # still receive the signal; a deferring handler covers them all.
+                pending = []
+                previous = {
+                    signum: signal.signal(signum, lambda received, frame: pending.append(received))
+                    for signum in (signal.SIGTERM, signal.SIGINT)
+                }
                 try:
                     os.link(source, destination)
                     created.append(destination)
                 finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                    for signum, handler in previous.items():
+                        signal.signal(signum, handler)
+                    # Replay inside the rollback handler, even when the link failed.
+                    for received in pending:
+                        signal.raise_signal(received)
         except BaseException as error:
-            for destination in created:
-                destination.unlink()
+            # Keep each name listed until it is gone, so a cancel during the
+            # cleanup still lets the caller finish the rollback.
+            for destination in list(created):
+                destination.unlink(missing_ok=True)
+                created.remove(destination)
             if not isinstance(error, FileExistsError):
                 raise
             number += 1
@@ -240,29 +256,43 @@ def aaf_report(
     return report
 
 
-def write_reports(path, report, *, mode=None, excluded_folders=()):
+def write_reports(path, report, *, mode=None, excluded_folders=(), published=None):
     path = path.resolve()
     stamp = datetime.fromisoformat(report["run_datetime"]).strftime("%Y%m%d-%H%M")
     prefix = "AAFGate" if mode is None else f"AAFGate_{mode}"
     name = f'{path.stem}_{prefix}_{report["verdict"]}_{stamp}'
     staging = staging_parent(path.parent, excluded_folders)
-    with tempfile.TemporaryDirectory(prefix="aaf-gate-", dir=staging) as scratch:
-        pdf = Path(scratch) / "report.pdf"
-        data = Path(scratch) / "report.json"
-        render_pdf(pdf, report)
-        data.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return publish_reports((pdf, data), path.parent, name)
+    published = [] if published is None else published
+    published.clear()
+    try:
+        with tempfile.TemporaryDirectory(prefix="aaf-gate-", dir=staging) as scratch:
+            pdf = Path(scratch) / "report.pdf"
+            data = Path(scratch) / "report.json"
+            render_pdf(pdf, report)
+            data.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            publish_reports((pdf, data), path.parent, name, published)
+    except BaseException:
+        # A cancel after publication, even on return or staging cleanup, must
+        # not leave published reports behind. Each name leaves the shared list
+        # once it is gone, so the caller's rollback never unlinks it again.
+        for destination in list(published):
+            destination.unlink(missing_ok=True)
+            published.remove(destination)
+        raise
+    return [str(destination) for destination in published]
 
 
-def write_check_reports(path, verdict, findings, *, run_datetime=None, **metadata):
+def write_check_reports(path, verdict, findings, *, run_datetime=None, published=None, **metadata):
     report = aaf_report(
         path, verdict, findings,
         run_datetime=run_datetime or datetime.now().astimezone(), **metadata,
     )
-    return write_reports(path, report)
+    return write_reports(path, report, published=published)
 
 
-def write_compare_reports(flagged, corrected, result, findings, diff_items, **metadata):
+def write_compare_reports(
+    flagged, corrected, result, findings, diff_items, *, published=None, **metadata,
+):
     headers = {}
     for role, path in (("flagged", flagged), ("corrected", corrected)):
         headers[role] = aaf_report(
@@ -292,4 +322,7 @@ def write_compare_reports(flagged, corrected, result, findings, diff_items, **me
     }
     if result.get("reason"):
         report["reason"] = result["reason"]
-    return write_reports(corrected, report, mode="Compare", excluded_folders=(flagged.parent,))
+    return write_reports(
+        corrected, report, mode="Compare", excluded_folders=(flagged.parent,),
+        published=published,
+    )
