@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -114,7 +115,7 @@ def test_expected_format_comes_from_bundled_config(
     config = json.loads(config_path.read_text())
     config["format_mismatch"]["expected"][field] = value
     config_path.write_text(json.dumps(config))
-    monkeypatch.setenv("PYTHONPATH", str(bundle))
+    monkeypatch.setenv("PYTHONPATH", str(bundle), prepend=os.pathsep)
 
     events = check(path)
 
