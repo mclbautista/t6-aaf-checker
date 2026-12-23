@@ -273,9 +273,11 @@ def write_reports(path, report, *, mode=None, excluded_folders=(), published=Non
             publish_reports((pdf, data), path.parent, name, published)
     except BaseException:
         # A cancel after publication, even on return or staging cleanup, must
-        # not leave published reports behind.
-        for destination in published:
+        # not leave published reports behind. Each name leaves the shared list
+        # once it is gone, so the caller's rollback never unlinks it again.
+        for destination in list(published):
             destination.unlink(missing_ok=True)
+            published.remove(destination)
         raise
     return [str(destination) for destination in published]
 

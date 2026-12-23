@@ -414,6 +414,78 @@ def test_sigterm_during_staging_cleanup_removes_the_published_pair(tmp_path, mon
     assert {entry.name: file_hash(entry) for entry in path.parent.iterdir()} == original
 
 
+def wait_until_stopped(process):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        pid, status = os.waitpid(process.pid, os.WUNTRACED | os.WNOHANG)
+        if pid:
+            if os.WIFSTOPPED(status):
+                return
+            pytest.fail("Worker exited before reaching the delayed filesystem call")
+        time.sleep(0.01)
+    pytest.fail("Worker did not reach the delayed filesystem call")
+
+
+def test_cancelled_rollback_does_not_delete_a_concurrent_runs_reports(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "shared.aaf")
+    # Both runs share a frozen clock, so they publish under the same names.
+    # Only the cancelled run suspends: once as staging is cleaned up after
+    # publication, and again after its rollback has unlinked both reports.
+    startup_code(tmp_path, monkeypatch,
+        "import datetime, os\n"
+        "class FixedDatetime(datetime.datetime):\n"
+        "    @classmethod\n"
+        "    def now(cls, tz=None):\n"
+        "        return cls(2026, 11, 18, 9, 45, tzinfo=tz)\n"
+        "datetime.datetime = FixedDatetime\n"
+        "if os.environ.get('AAF_GATE_TEST_CANCELLED_RUN'):\n"
+        "    import pathlib, shutil, signal\n"
+        "    original_rmtree = shutil.rmtree\n"
+        "    def delayed_rmtree(*args, **kwargs):\n"
+        "        os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "        return original_rmtree(*args, **kwargs)\n"
+        "    shutil.rmtree = delayed_rmtree\n"
+        "    original_unlink = pathlib.Path.unlink\n"
+        "    unlinked = []\n"
+        "    def delayed_unlink(self, *args, **kwargs):\n"
+        "        result = original_unlink(self, *args, **kwargs)\n"
+        "        if 'AAFGate' in self.name:\n"
+        "            unlinked.append(self)\n"
+        "            if len(unlinked) == 2:\n"
+        "                os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "        return result\n"
+        "    pathlib.Path.unlink = delayed_unlink\n"
+    )
+    cancelled = subprocess.Popen(
+        [sys.executable, str(WORKER), "check", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=dict(os.environ, AAF_GATE_TEST_CANCELLED_RUN="1"),
+    )
+    try:
+        wait_until_stopped(cancelled)
+        cancelled.send_signal(signal.SIGTERM)
+        cancelled.send_signal(signal.SIGCONT)
+        wait_until_stopped(cancelled)
+        assert not list(path.parent.glob("*AAFGate*"))
+
+        # A concurrent run now publishes its reports under the freed names.
+        saved = reports(check(path))
+        assert saved[".pdf"].stem == "shared_AAFGate_PASS_20261118-0945"
+        published = {suffix: file_hash(report) for suffix, report in saved.items()}
+
+        cancelled.send_signal(signal.SIGCONT)
+        stdout, _ = cancelled.communicate(timeout=15)
+        assert not any(json.loads(line)["type"] == "terminal" for line in stdout.splitlines())
+        assert cancelled.returncode != 0
+    finally:
+        if cancelled.poll() is None:
+            cancelled.kill()
+        cancelled.communicate()
+
+    assert {suffix: file_hash(report) for suffix, report in saved.items()
+            if report.exists()} == published
+
+
 def test_concurrent_checks_publish_distinct_complete_pairs(make_aaf, fixed_clock):
     path = make_aaf()
 
