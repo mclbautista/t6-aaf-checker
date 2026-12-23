@@ -68,6 +68,7 @@ def test_quiet_nonzero_audio_is_information_and_stays_pass(
 
 def configure_bundle(tmp_path, monkeypatch, **changes):
     import json
+    import os
     from pathlib import Path
     import shutil
 
@@ -82,7 +83,7 @@ def configure_bundle(tmp_path, monkeypatch, **changes):
         else:
             config[key] = value
     config_path.write_text(json.dumps(config))
-    monkeypatch.setenv("PYTHONPATH", str(bundle))
+    monkeypatch.setenv("PYTHONPATH", str(bundle), prepend=os.pathsep)
 
 
 @pytest.mark.parametrize("mode", ["embedded", "linked"])

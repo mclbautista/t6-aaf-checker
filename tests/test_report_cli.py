@@ -27,6 +27,7 @@ def fixed_clock(tmp_path, monkeypatch):
     startup = tmp_path / "python-startup"
     startup.mkdir()
     (startup / "sitecustomize.py").write_text(
+        "import offline_install\n"
         "import datetime\n"
         "class FixedDatetime(datetime.datetime):\n"
         "    @classmethod\n"
@@ -45,7 +46,7 @@ def file_hash(path):
 def startup_code(tmp_path, monkeypatch, code):
     startup = tmp_path / "io-startup"
     startup.mkdir()
-    (startup / "sitecustomize.py").write_text(code)
+    (startup / "sitecustomize.py").write_text("import offline_install\n" + code)
     monkeypatch.setenv("PYTHONPATH", str(startup) + os.pathsep + os.environ.get("PYTHONPATH", ""))
 
 

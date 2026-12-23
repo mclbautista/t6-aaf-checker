@@ -1,6 +1,19 @@
+import os
+from pathlib import Path
+
 import pytest
 
+from offline import network_blocked
 from synthetic_aaf import Timeline
+
+
+@pytest.fixture(autouse=True)
+def block_outbound_network(monkeypatch):
+    # The worker runs as a subprocess, so child interpreters install the guard too.
+    startup = Path(__file__).parent / "offline_startup"
+    monkeypatch.setenv("PYTHONPATH", str(startup), prepend=os.pathsep)
+    with network_blocked():
+        yield
 
 
 @pytest.fixture
