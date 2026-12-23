@@ -124,7 +124,7 @@ def main():
         if marker_paths:
             fields["marker_paths"] = marker_paths
         emit("terminal", **fields, report_paths=report_paths)
-    except BaseException:
+    except (SystemExit, KeyboardInterrupt):
         # A cancel up to and including the terminal event must not leave published reports behind.
         for destination in published:
             Path(destination).unlink(missing_ok=True)

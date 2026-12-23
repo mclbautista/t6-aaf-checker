@@ -486,6 +486,32 @@ def test_cancelled_rollback_does_not_delete_a_concurrent_runs_reports(tmp_path, 
             if report.exists()} == published
 
 
+def test_broken_stdout_at_terminal_emission_keeps_the_finished_reports(tmp_path, monkeypatch):
+    path = Timeline().export(tmp_path / "delivery" / "finished.aaf")
+    # The reader goes away just before the terminal event; nothing cancels the run.
+    startup_code(tmp_path, monkeypatch,
+        "import os, sys\n"
+        "def break_stdout(frame, event, arg):\n"
+        "    if (event == 'call' and frame.f_code.co_name == 'emit'\n"
+        "            and frame.f_locals.get('event_type') == 'terminal'):\n"
+        "        reader, writer = os.pipe()\n"
+        "        os.close(reader)\n"
+        "        os.dup2(writer, 1)\n"
+        "sys.setprofile(break_stdout)\n"
+    )
+
+    process = subprocess.run(
+        [sys.executable, str(WORKER), "check", str(path)],
+        capture_output=True, text=True, timeout=15,
+    )
+
+    assert process.returncode != 0
+    assert "BrokenPipeError" in process.stderr
+    assert not any(json.loads(line)["type"] == "terminal" for line in process.stdout.splitlines())
+    assert len(list(path.parent.glob("finished_AAFGate_PASS_*.pdf"))) == 1
+    assert len(list(path.parent.glob("finished_AAFGate_PASS_*.json"))) == 1
+
+
 def test_concurrent_checks_publish_distinct_complete_pairs(make_aaf, fixed_clock):
     path = make_aaf()
 
