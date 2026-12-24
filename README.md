@@ -62,3 +62,9 @@ synthetically in pytest temporary directories; size boundaries use sparse
 padding. Compare tests use small timelines, regenerated mob IDs, embedded and
 linked exports, duplicate uses, and defective variants, asserting only the CLI
 events.
+
+The referee (`.github/workflows/referee.yml`, shared from t6-core) fails a pull
+request that weakens its tests or changes CI; the owner's `referee-ok` label
+passes it. GitHub blocks its event, `pull_request_target`, in public repositories
+by default, so it needs the Actions policy under Settings > Actions > Policies.
+Without that policy the run ends as "Startup failure".
